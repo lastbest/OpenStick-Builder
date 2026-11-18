@@ -707,17 +707,26 @@ async function loadDevice() {
   loadThermal().catch((e) => toast(e.message));
 }
 
+const mhz = (khz) => (khz ? `${Math.round(khz / 1000)}MHz` : "-");
+
 async function loadThermal() {
   const t = await api("/api/thermal");
   const f = $("#thermal-form");
   f.enabled.checked = t.enabled;
   f.warn_c.value = t.warn_c;
+  f.throttle.checked = t.throttle;
+  const sel = f.max_khz;
+  sel.replaceChildren(new Option("제한 없음 (최대)", ""));
+  (t.avail_khz || []).forEach((k) => sel.add(new Option(mhz(k), k)));
+  sel.value = t.max_khz || "";
   const now = $("#thermal-now");
   now.textContent = t.current_c != null ? `현재 ${Math.round(t.current_c)}°C` : "-";
   now.className = "tag" + (t.current_c != null && t.current_c >= t.warn_c ? " err" : "");
+  $("#thermal-cpu").textContent = `CPU 현재 상한 ${mhz(t.cur_max_khz)} / 하드웨어 최대 ${mhz(t.hw_max_khz)}`
+    + (t.cur_max_khz && t.hw_max_khz && t.cur_max_khz < t.hw_max_khz ? " · 스로틀 적용 중" : "");
   $("#thermal-zones").textContent = Object.entries(t.zones || {})
     .map(([k, v]) => `${k.replace(/-thermal$/, "")} ${Math.round(v)}°C`).join(" · ")
-    + (t.has_telegram ? "" : "  — 텔레그램 미설정");
+    + (t.has_telegram ? "" : "  — 알림은 텔레그램 설정 필요");
 }
 
 $("#thermal-form").addEventListener("submit", (e) => {
@@ -725,7 +734,10 @@ $("#thermal-form").addEventListener("submit", (e) => {
   const f = e.target;
   busy($("button.primary", f), async () => {
     try {
-      await api("/api/thermal", { enabled: f.enabled.checked, warn_c: +f.warn_c.value });
+      await api("/api/thermal", {
+        enabled: f.enabled.checked, warn_c: +f.warn_c.value,
+        throttle: f.throttle.checked, max_khz: f.max_khz.value ? +f.max_khz.value : null,
+      });
       setResult(f, "저장했습니다.", true);
       loadThermal().catch(() => {});
     } catch (err) { setResult(f, err.message, false); }

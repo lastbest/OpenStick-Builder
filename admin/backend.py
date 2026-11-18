@@ -23,6 +23,9 @@ THERMAL_POLL = 30               # 발열 모니터 주기(초)
 THERMAL_WARN_DEFAULT = 80       # 기본 경고 온도(°C); 임계 95°C 전에 알린다
 THERMAL_CRIT = 95               # 하드웨어 보호 셧다운 온도(°C)
 THERMAL_HYST = 6                # 회복 알림 이력(경고 해제 폭, °C)
+THROTTLE_HOT = 82               # 이 온도 이상이면 CPU 클럭을 한 단계 낮춘다(°C)
+THROTTLE_COOL = 74              # 이 온도 이하면 다시 한 단계 올린다(°C)
+CPUFREQ = "/sys/devices/system/cpu/cpufreq/policy0"   # msm8916은 4코어 단일 policy
 
 _apn_lock = threading.Lock()
 _wifi_lock = threading.Lock()
@@ -527,13 +530,52 @@ class Backend:
             return
         threading.Thread(target=self._do_notify, args=(dict(t), msg), daemon=True).start()
 
-    # ================= 발열 알림 =================
+    # ================= 발열 알림 / CPU 스로틀 =================
+    def _avail_khz(self):
+        """지원 CPU 클럭(kHz), 높은 순."""
+        raw = _read(f"{CPUFREQ}/scaling_available_frequencies", "") or ""
+        return sorted((int(x) for x in raw.split() if x.isdigit()), reverse=True)
+
+    def _hw_max_khz(self):
+        return _num(_read(f"{CPUFREQ}/cpuinfo_max_freq"))
+
+    def _cur_max_khz(self):
+        return _num(_read(f"{CPUFREQ}/scaling_max_freq"))
+
+    def _set_cpu_max(self, khz):
+        try:
+            with open(f"{CPUFREQ}/scaling_max_freq", "w") as f:
+                f.write(str(int(khz)))
+            return True
+        except OSError as e:
+            print(f"cpu cap: {e}", flush=True)
+            return False
+
+    def _base_cap_khz(self, c=None):
+        """평상시 CPU 상한: 설정값(max_khz)이 있으면 그 값, 없으면 하드웨어 최대."""
+        c = self.settings.get("thermal") if c is None else c
+        freqs = self._avail_khz()
+        if not freqs:
+            return None
+        base = (c or {}).get("max_khz") or self._hw_max_khz() or freqs[0]
+        return min(base, freqs[0])
+
+    def _apply_base_cap(self):
+        """설정이 바뀌거나 시작할 때, CPU 상한을 평상시 값으로 되돌린다."""
+        base = self._base_cap_khz()
+        if base:
+            self._tcap = base
+            self._set_cpu_max(base)
+
     def thermal_get(self):
         c = self.settings.get("thermal") or {}
         temps = self._temps()
         return {"enabled": bool(c.get("enabled")), "warn_c": c.get("warn_c", THERMAL_WARN_DEFAULT),
                 "current_c": max(temps.values()) if temps else None, "zones": temps,
-                "crit_c": THERMAL_CRIT, "has_telegram": self._tg_target() is not None}
+                "crit_c": THERMAL_CRIT, "has_telegram": self._tg_target() is not None,
+                "throttle": bool(c.get("throttle")), "max_khz": c.get("max_khz"),
+                "avail_khz": self._avail_khz(), "cur_max_khz": self._cur_max_khz(),
+                "hw_max_khz": self._hw_max_khz()}
 
     def thermal_set(self, d):
         c = dict(self.settings.get("thermal") or {})
@@ -542,36 +584,69 @@ class Backend:
             if w is None or not 60 <= w <= 90:
                 raise ValueError("경고 온도는 60~90°C 사이")
             c["warn_c"] = int(w)
+        if "max_khz" in d:
+            mk = d.get("max_khz")
+            if mk in (None, "", 0, "0"):
+                c.pop("max_khz", None)              # 제한 없음 = 하드웨어 최대
+            else:
+                mk = int(mk)
+                if mk not in self._avail_khz():
+                    raise ValueError("지원하지 않는 CPU 클럭")
+                c["max_khz"] = mk
+        if "throttle" in d:
+            c["throttle"] = bool(d["throttle"])
         if d.get("enabled") and not self._tg_target():
             raise ValueError("먼저 텔레그램 봇 토큰과 방 ID를 저장하세요")
         c["enabled"] = bool(d.get("enabled"))
         self.settings.update(thermal=c)
+        self._apply_base_cap()                      # 새 상한 적용(스로틀 꺼졌으면 복구)
         return self.thermal_get()
+
+    def _throttle_step(self, mx, c):
+        """평상시 상한(base)을 매 틱 강제하고, 뜨거우면 한 단계씩 더 낮춘다.
+        상한은 내부 상태(_tcap)로 관리해 커널 쿨링이 값을 되돌려도 유지한다.
+        (CPU 발열만 누른다 - 모뎀 RF가 주 열원이면 효과는 제한적이다.)"""
+        freqs = self._avail_khz()
+        base = self._base_cap_khz(c)
+        if not freqs or not base:
+            return
+        allowed = [f for f in freqs if f <= base] or [freqs[-1]]
+        if getattr(self, "_tcap", None) not in allowed:
+            self._tcap = allowed[0]                 # = base
+        i = allowed.index(self._tcap)
+        if mx >= THROTTLE_HOT and i < len(allowed) - 1:
+            self._tcap = allowed[i + 1]
+        elif mx <= THROTTLE_COOL and i > 0:
+            self._tcap = allowed[i - 1]
+        self._set_cpu_max(self._tcap)               # 매 틱 강제
 
     def _thermal_loop(self):
         alerted = False
+        self._apply_base_cap()                      # 부팅 시 평상시 상한 적용
         while True:
             time.sleep(THERMAL_POLL)
             try:
                 c = self.settings.get("thermal") or {}
-                tg = self._tg_target()
-                if not c.get("enabled") or not tg:
-                    alerted = False
-                    continue
                 temps = self._temps()
                 if not temps:
                     continue
-                hot = c.get("warn_c", THERMAL_WARN_DEFAULT)
                 zone, mx = max(temps.items(), key=lambda kv: kv[1])
-                if not alerted and mx >= hot:
-                    alerted = True
-                    _tg_send(tg[0], tg[1],
-                             f"⚠️ 발열 경고: {mx:.0f}°C ({zone})\n"
-                             f"임계 {THERMAL_CRIT}°C에 도달하면 자동으로 전원이 꺼집니다. "
-                             f"통풍을 확인하세요.")
-                elif alerted and mx <= hot - THERMAL_HYST:
+                if c.get("throttle"):               # 스로틀은 텔레그램과 무관하게 동작
+                    self._throttle_step(mx, c)
+                tg = self._tg_target()
+                if c.get("enabled") and tg:
+                    hot = c.get("warn_c", THERMAL_WARN_DEFAULT)
+                    if not alerted and mx >= hot:
+                        alerted = True
+                        _tg_send(tg[0], tg[1],
+                                 f"⚠️ 발열 경고: {mx:.0f}°C ({zone})\n"
+                                 f"임계 {THERMAL_CRIT}°C에 도달하면 자동으로 전원이 꺼집니다. "
+                                 f"통풍을 확인하세요.")
+                    elif alerted and mx <= hot - THERMAL_HYST:
+                        alerted = False
+                        _tg_send(tg[0], tg[1], f"✅ 온도 정상 회복: {mx:.0f}°C")
+                else:
                     alerted = False
-                    _tg_send(tg[0], tg[1], f"✅ 온도 정상 회복: {mx:.0f}°C")
             except Exception as e:  # noqa: BLE001 - 모니터는 절대 죽지 않는다
                 print(f"thermal monitor: {e}", flush=True)
 

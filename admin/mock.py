@@ -168,9 +168,13 @@ class Backend:
     def thermal_get(self):
         zones = {"modem-thermal": 61 + random.randint(-2, 6), "gpu-thermal": 58 + random.randint(-2, 8),
                  "cpu0-1-thermal": 60 + random.randint(-2, 5)}
+        avail = [998400, 800000, 400000, 200000]
+        base = self.thermal.get("max_khz") or 998400
         return {"enabled": self.thermal["enabled"], "warn_c": self.thermal["warn_c"],
                 "current_c": max(zones.values()), "zones": zones, "crit_c": 95,
-                "has_telegram": bool(self.telegram["token"] and self.telegram["chat_id"])}
+                "has_telegram": bool(self.telegram["token"] and self.telegram["chat_id"]),
+                "throttle": bool(self.thermal.get("throttle")), "max_khz": self.thermal.get("max_khz"),
+                "avail_khz": avail, "cur_max_khz": base, "hw_max_khz": 998400}
 
     def thermal_set(self, d):
         if "warn_c" in d:
@@ -178,6 +182,16 @@ class Backend:
             if not 60 <= w <= 90:
                 raise ValueError("경고 온도는 60~90°C 사이")
             self.thermal["warn_c"] = w
+        if "max_khz" in d:
+            mk = d.get("max_khz")
+            if mk in (None, "", 0, "0"):
+                self.thermal.pop("max_khz", None)
+            elif int(mk) not in (998400, 800000, 400000, 200000):
+                raise ValueError("지원하지 않는 CPU 클럭")
+            else:
+                self.thermal["max_khz"] = int(mk)
+        if "throttle" in d:
+            self.thermal["throttle"] = bool(d["throttle"])
         if d.get("enabled") and not (self.telegram["token"] and self.telegram["chat_id"]):
             raise ValueError("먼저 텔레그램 봇 토큰과 방 ID를 저장하세요")
         self.thermal["enabled"] = bool(d.get("enabled"))
