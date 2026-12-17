@@ -26,6 +26,10 @@ THERMAL_HYST = 6                # 회복 알림 이력(경고 해제 폭, °C)
 THROTTLE_HOT = 82               # 이 온도 이상이면 CPU 클럭을 한 단계 낮춘다(°C)
 THROTTLE_COOL = 74              # 이 온도 이하면 다시 한 단계 올린다(°C)
 CPUFREQ = "/sys/devices/system/cpu/cpufreq/policy0"   # msm8916은 4코어 단일 policy
+WATCHDOG_POLL = 120            # 연결 점검 주기(초)
+WATCHDOG_RECONNECT_AT = 2      # 연속 실패 n회 → 데이터 재연결 시도 (~4분)
+WATCHDOG_REBOOT_AT = 4         # 연속 실패 n회 → 재부팅으로 복구 (~8분)
+WATCHDOG_TEST_IP = "1.1.1.1"   # wwan0로 핑해 실제 데이터 흐름을 확인
 
 _apn_lock = threading.Lock()
 _wifi_lock = threading.Lock()
@@ -95,6 +99,7 @@ class Backend:
         self.settings = netctl.Settings("/var/lib/openstick-admin/settings.json")
         self.msgs.on_inbound = self._notify_telegram      # 수신 시 텔레그램 전달(설정 시)
         threading.Thread(target=self._thermal_loop, name="thermal", daemon=True).start()
+        threading.Thread(target=self._watchdog_loop, name="net-watchdog", daemon=True).start()
         self.net = netctl.NetCtl(self.settings)            # 데이터 사용량, 기기 차단 (nft inet osa)
         self.sys = systools.SysTools(self.settings, wan_connected=self._wan_up)
         # 신호 상세값(RSRP 등)은 주기 설정을 해야 갱신됨
@@ -448,6 +453,91 @@ class Backend:
     def reboot(self):
         threading.Timer(1.5, lambda: subprocess.run(["systemctl", "reboot"])).start()
         return {"ok": True}
+
+    # ================= 연결 워치독 / 수동 복구 =================
+    def _internet_ok(self):
+        """wwan0로 외부에 핑. 모뎀이 '연결됨'이어도 실제 데이터가 죽는 경우를 잡는다."""
+        try:
+            p = subprocess.run(["ping", "-c1", "-W3", "-I", "wwan0", WATCHDOG_TEST_IP],
+                               capture_output=True, timeout=8)
+            return p.returncode == 0
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _modem_connected(self):
+        """모뎀이 '연결됨'이라고 보고하는가. (신호 없음/등록중과 구분해 재부팅 루프를 막는다.)"""
+        try:
+            return mmcli_json("-m", "any").get("modem", {}).get("generic", {}).get("state") == "connected"
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _reconnect_lte(self):
+        run(["nmcli", "connection", "down", LTE_CONN], check=False, timeout=25)
+        time.sleep(3)
+        run(["nmcli", "connection", "up", LTE_CONN], check=False, timeout=45)
+
+    def net_recover(self):
+        """수동 복구: 데이터 재연결을 시도하고 인터넷이 돌아왔는지 확인한다.
+        (이 기기는 재연결이 실패하는 경우가 잦아, 안 되면 재부팅을 안내한다.)"""
+        self._reconnect_lte()
+        time.sleep(6)
+        return {"ok": True, "internet": self._internet_ok()}
+
+    def watchdog_get(self):
+        c = self.settings.get("watchdog") or {}
+        return {"enabled": c.get("enabled", True), "internet": self._internet_ok(),
+                "poll_sec": WATCHDOG_POLL, "reboot_after_sec": WATCHDOG_POLL * WATCHDOG_REBOOT_AT}
+
+    def watchdog_set(self, d):
+        c = dict(self.settings.get("watchdog") or {})
+        c["enabled"] = bool(d.get("enabled"))
+        self.settings.update(watchdog=c)
+        return self.watchdog_get()
+
+    def _watchdog_loop(self):
+        """데이터가 끊기면 재연결→재부팅 순으로 스스로 복구한다 (기본 켜짐)."""
+        fails = 0
+        while True:
+            time.sleep(WATCHDOG_POLL)
+            try:
+                c = self.settings.get("watchdog") or {}
+                if not c.get("enabled", True):
+                    fails = 0
+                    continue
+                if self._internet_ok():
+                    fails = 0
+                    continue
+                fails += 1
+                print(f"watchdog: 인터넷 끊김 감지 ({fails})", flush=True)
+                if fails == WATCHDOG_RECONNECT_AT:
+                    print("watchdog: 데이터 재연결 시도", flush=True)
+                    self._reconnect_lte()
+                elif fails >= WATCHDOG_REBOOT_AT:
+                    if self._modem_connected():        # '연결됨인데 데이터만 죽음' → 재부팅이 효과
+                        print("watchdog: 재부팅으로 복구", flush=True)
+                        subprocess.run(["systemctl", "reboot"], check=False)
+                    else:                              # 신호 없음/등록중 → 재부팅 무의미, 루프 방지
+                        print("watchdog: 모뎀 미연결(커버리지?) - 재부팅 보류", flush=True)
+                        fails = WATCHDOG_RECONNECT_AT  # 재연결만 계속 시도, 재부팅까지 다시 오르지 않음
+            except Exception as e:  # noqa: BLE001 - 워치독은 절대 죽지 않는다
+                print(f"watchdog: {e}", flush=True)
+
+    # ================= WiFi 전원(AP) =================
+    def wifi_power_get(self):
+        active = run(["systemctl", "is-active", "hostapd"], check=False).strip() == "active"
+        enabled = run(["systemctl", "is-enabled", "hostapd"], check=False).strip() == "enabled"
+        return {"on": active, "enabled_at_boot": enabled}
+
+    def wifi_power_set(self, d):
+        """WiFi AP를 켜고 끈다. 재부팅 후에도 유지되도록 enable/disable까지 한다."""
+        on = bool(d.get("on"))
+        if on:
+            run(["systemctl", "enable", "--now", "hostapd"], check=False, timeout=30)
+            run(["ip", "link", "set", WLAN_IF, "up"], check=False)
+        else:
+            run(["systemctl", "disable", "--now", "hostapd"], check=False, timeout=30)
+            run(["ip", "link", "set", WLAN_IF, "down"], check=False)
+        return self.wifi_power_get()
 
     # ================= 문자 (SMS/MMS) =================
     def messages_list(self, q):

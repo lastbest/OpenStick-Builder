@@ -447,7 +447,30 @@ $("#sms-form").addEventListener("submit", (e) => {
 const chSel = $('#wifi-form select[name="channel"]');
 for (let c = 1; c <= 13; c++) chSel.add(new Option(`${c}`, c));
 
+async function loadWifiPower() {
+  const t = await api("/api/wifi/power");
+  const f = $("#wifi-power-form");
+  f.on.checked = t.on;
+  const s = $("#wifi-power-status");
+  s.textContent = t.on ? "켜짐" : "꺼짐";
+  s.className = "tag" + (t.on ? "" : " err");
+}
+$("#wifi-power-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const f = e.target;
+  const on = f.on.checked;
+  if (!on && !confirm("WiFi를 끌까요? WiFi로 접속 중인 기기는 연결이 끊깁니다. (USB 접속은 유지)")) return;
+  busy($("button.primary", f), async () => {
+    try {
+      await api("/api/wifi/power", { on });
+      setResult(f, on ? "WiFi를 켰습니다." : "WiFi를 껐습니다.", true);
+      loadWifiPower().catch(() => {});
+    } catch (err) { setResult(f, err.message, false); }
+  });
+});
+
 async function loadWifi() {
+  loadWifiPower().catch((e) => toast(e.message));
   const w = await api("/api/wifi");
   const f = $("#wifi-form");
   f.ssid.value = w.ssid;
@@ -520,7 +543,38 @@ $("#usage-reset").addEventListener("click", async () => {
   try { await api("/api/usage/reset", {}); toast("사용량 기록을 초기화했습니다"); loadUsage(); } catch (e) { toast(e.message); }
 });
 
+async function loadWatchdog() {
+  const t = await api("/api/watchdog");
+  const f = $("#watchdog-form");
+  f.enabled.checked = t.enabled;
+  const s = $("#net-status");
+  s.textContent = t.internet ? "인터넷 정상" : "인터넷 끊김";
+  s.className = "tag" + (t.internet ? "" : " err");
+}
+$("#watchdog-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const f = e.target;
+  busy($("button.primary", f), async () => {
+    try {
+      await api("/api/watchdog", { enabled: f.enabled.checked });
+      setResult(f, "저장했습니다.", true);
+      loadWatchdog().catch(() => {});
+    } catch (err) { setResult(f, err.message, false); }
+  });
+});
+$("#net-recover").addEventListener("click", (e) => busy(e.target, async () => {
+  const f = $("#watchdog-form");
+  setResult(f, "복구 중… (최대 30초)", true);
+  try {
+    const r = await api("/api/net/recover", {});
+    if (r.internet) setResult(f, "인터넷이 복구됐습니다.", true);
+    else setResult(f, "재연결로 복구되지 않았습니다. 기기 관리 > 재부팅을 눌러주세요.", false);
+    loadWatchdog().catch(() => {});
+  } catch (err) { setResult(f, err.message, false); }
+}));
+
 async function loadWan() {
+  loadWatchdog().catch((e) => toast(e.message));
   loadUsage().catch((e) => toast(e.message));
   const w = await api("/api/wan");
   const d = $("#data-form");

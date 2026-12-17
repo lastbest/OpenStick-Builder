@@ -143,6 +143,13 @@
 
     <!-- WiFi -->
     <section id="tab-wifi" class="tab hidden">
+      <form id="wifi-power-form" class="card form">
+        <h2>WiFi 전원 <span id="wifi-power-status" class="tag">-</span></h2>
+        <p class="muted small">USB로만 접속한다면 WiFi를 꺼서 전력·발열을 줄일 수 있습니다. 재부팅 후에도 유지됩니다.</p>
+        <label class="check"><input name="on" type="checkbox"> WiFi(핫스팟) 사용</label>
+        <button class="primary">적용</button>
+        <p class="result"></p>
+      </form>
       <form id="wifi-form" class="card form">
         <h2>WiFi 설정</h2>
         <label>WiFi 이름 (SSID)<input name="ssid" maxlength="32" required></label>
@@ -169,6 +176,17 @@
         <label class="check"><input name="data_enabled" type="checkbox"> 모바일 데이터 사용</label>
         <label class="check"><input name="roaming_allowed" type="checkbox"> 로밍 중 데이터 허용</label>
         <button class="primary">저장</button>
+        <p class="result"></p>
+      </form>
+
+      <form id="watchdog-form" class="card form">
+        <h2>연결 자동 복구 <span id="net-status" class="tag">-</span></h2>
+        <p class="muted small">모뎀이 '연결됨'인데 실제 데이터가 끊기면 스스로 재연결하고, 안 되면 재부팅으로 복구합니다. (약 4분 뒤 재연결 시도 · 8분 뒤 재부팅)</p>
+        <label class="check"><input name="enabled" type="checkbox"> 자동 복구 사용</label>
+        <div class="row">
+          <button class="primary">저장</button>
+          <button type="button" id="net-recover" class="ghost">지금 복구</button>
+        </div>
         <p class="result"></p>
       </form>
 

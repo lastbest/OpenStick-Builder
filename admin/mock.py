@@ -24,6 +24,8 @@ class Backend:
         self.sysd = {"leds": "on", "tz": "Asia/Seoul", "dns": "adguard"}
         self.telegram = {"enabled": False, "chat_id": "", "token": "", "send_media": True}
         self.thermal = {"enabled": False, "warn_c": 80}
+        self.watchdog = {"enabled": True}
+        self.wifi_on = True
 
     def _bearer(self):
         if not self.wan["data_enabled"]:
@@ -196,6 +198,25 @@ class Backend:
             raise ValueError("먼저 텔레그램 봇 토큰과 방 ID를 저장하세요")
         self.thermal["enabled"] = bool(d.get("enabled"))
         return self.thermal_get()
+
+    def watchdog_get(self):
+        return {"enabled": self.watchdog["enabled"], "internet": True,
+                "poll_sec": 120, "reboot_after_sec": 480}
+
+    def watchdog_set(self, d):
+        self.watchdog["enabled"] = bool(d.get("enabled"))
+        return self.watchdog_get()
+
+    def net_recover(self):
+        time.sleep(1)
+        return {"ok": True, "internet": True}
+
+    def wifi_power_get(self):
+        return {"on": self.wifi_on, "enabled_at_boot": self.wifi_on}
+
+    def wifi_power_set(self, d):
+        self.wifi_on = bool(d.get("on"))
+        return self.wifi_power_get()
 
 
     # 데이터 사용량 / 차단
